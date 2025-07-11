@@ -31,7 +31,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-wc-parser = "0.1.1"
+wc-parser = "0.1.2"
 ```
 
 ### Basic Usage
