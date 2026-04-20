@@ -3,3 +3,7 @@
 /target/
 **/*.rs.bk
 /src/bin/
+
+# Local bench artifacts
+/bench_results/
+/_chat.txt
