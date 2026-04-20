@@ -10,12 +10,17 @@ repository = "https://github.com/zktaiga/wc-parser"
 
 [dependencies]
 chrono = "0.4.41"
-lazy_static = "1.5.0"
 regex = "1.11.1"
 rayon = "1.10.0"
 memmap2 = "0.9"
+# UI dependencies moved to examples/interactive_cli/
+
+
 
 [[example]]
 name = "main"
 path = "examples/main.rs"
+
+# Interactive CLI is now a separate workspace member
+# Run with: cd examples/interactive_cli && cargo run <chat_file>
 

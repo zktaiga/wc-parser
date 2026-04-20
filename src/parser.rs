@@ -1,32 +1,23 @@
-use crate::datetime::{days_before_months, normalize_date, order_date_components, convert_time_12_to_24, normalize_ampm, normalize_time};
+use crate::datetime::{apply_ampm, days_before_months, normalize_ampm, order_date_components, parse_time_components};
 use crate::models::{Attachment, Message, ParseStringOptions, RawMessage};
-use lazy_static::lazy_static;
-use regex::Regex;
 use rayon::prelude::*;
+use regex::Regex;
+use std::borrow::Cow;
+use std::sync::LazyLock;
 
-lazy_static! {
-    static ref SHARED_REGEX: Regex = Regex::new(r"^(?:\u{200E}|\u{200F})*\[?(\d{1,4}[-/.]\s?\d{1,4}[-/.]\s?\d{1,4})[,.]?\s\D*?(\d{1,2}[.:]\d{1,2}(?:[.:]\d{1,2})?)(?:(?:\s|\u{202F})([AaPp](?:\.\s?|\s?)[Mm]\.?))?\]?(?:\s-|:)?\s").unwrap();
-    static ref AUTHOR_AND_MESSAGE_REGEX: Regex = Regex::new(r"(?s)(.+?):\s(.*)").unwrap();
-    static ref MESSAGE_REGEX: Regex = Regex::new(r"(?s)(.*)").unwrap();
-    static ref REGEX_ATTACHMENT: Regex = Regex::new(r"^(?:\u{200E}|\u{200F})*(?:<.+:(.+)>|([\w-]+\.\w+)\s[(<].+[)>])").unwrap();
-    // Precompiled full regexes to avoid runtime compilation cost on each function call
-    static ref REGEX_USER: Regex = Regex::new(&format!("{}{}", SHARED_REGEX.as_str(), AUTHOR_AND_MESSAGE_REGEX.as_str())).unwrap();
-    static ref REGEX_SYSTEM: Regex = Regex::new(&format!("{}{}", SHARED_REGEX.as_str(), MESSAGE_REGEX.as_str())).unwrap();
-}
+const SHARED_PATTERN: &str = r"^(?:\u{200E}|\u{200F})*\[?(\d{1,4}[-/.]\s?\d{1,4}[-/.]\s?\d{1,4})[,.]?\s\D*?(\d{1,2}[.:]\d{1,2}(?:[.:]\d{1,2})?)(?:(?:\s|\u{202F})([AaPp](?:\.\s?|\s?)[Mm]\.?))?\]?(?:\s-|:)?\s";
+const USER_TAIL: &str = r"(?s)(.+?):\s(.*)";
+const SYSTEM_TAIL: &str = r"(?s)(.*)";
 
-#[allow(dead_code)]
-fn get_full_regex(is_system: bool) -> Regex {
-    let pattern = if is_system {
-        format!("{}{}", SHARED_REGEX.as_str(), MESSAGE_REGEX.as_str())
-    } else {
-        format!(
-            "{}{}",
-            SHARED_REGEX.as_str(),
-            AUTHOR_AND_MESSAGE_REGEX.as_str()
-        )
-    };
-    Regex::new(&pattern).unwrap()
-}
+static REGEX_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("{SHARED_PATTERN}{USER_TAIL}")).unwrap()
+});
+static REGEX_SYSTEM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("{SHARED_PATTERN}{SYSTEM_TAIL}")).unwrap()
+});
+static REGEX_ATTACHMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\u{200E}|\u{200F})*(?:<.+:(.+)>|([\w-]+\.\w+)\s[(<].+[)>])").unwrap()
+});
 
 /// Takes an array of lines and detects the lines that are part of a previous
 /// message (multiline messages) and merges them.
@@ -102,6 +93,167 @@ pub fn make_array_of_messages_with_debug(lines: &[&str], debug: bool) -> Vec<Raw
     acc
 }
 
+fn strip_rtl_and_trim(message: String) -> String {
+    let has_rtl = message.contains('\u{200E}') || message.contains('\u{200F}');
+    let cleaned = if has_rtl {
+        message
+            .chars()
+            .filter(|&c| c != '\u{200E}' && c != '\u{200F}')
+            .collect::<String>()
+    } else {
+        message
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.len() == cleaned.len() {
+        cleaned
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn strip_rtl_and_trim_cow(message: &str) -> Cow<'_, str> {
+    let has_rtl = message.contains('\u{200E}') || message.contains('\u{200F}');
+    if has_rtl {
+        let cleaned: String = message
+            .chars()
+            .filter(|&c| c != '\u{200E}' && c != '\u{200F}')
+            .collect();
+        Cow::Owned(cleaned.trim().to_string())
+    } else {
+        let trimmed = message.trim();
+        if trimmed.len() == message.len() {
+            Cow::Borrowed(message)
+        } else {
+            Cow::Borrowed(trimmed)
+        }
+    }
+}
+
+struct Chunk<'a> {
+    is_system: bool,
+    text: Cow<'a, str>,
+}
+
+struct Extracted {
+    first: u32,
+    second: u32,
+    year: i32,
+    hour: u32,
+    minute: u32,
+    second_of_minute: u32,
+    author: Option<String>,
+    message: String,
+    attachment: Option<Attachment>,
+}
+
+pub(crate) fn parse_lines(lines: &[&str], options: &ParseStringOptions) -> Vec<Message> {
+    let mut days_first = options.days_first;
+    let parse_attachments = options.parse_attachments;
+
+    let user_re = &*REGEX_USER;
+    let system_re = &*REGEX_SYSTEM;
+
+    let mut chunks: Vec<Chunk<'_>> = Vec::with_capacity(lines.len());
+
+    for &line in lines {
+        if user_re.is_match(line) {
+            chunks.push(Chunk { is_system: false, text: Cow::Borrowed(line) });
+        } else if system_re.is_match(line) {
+            chunks.push(Chunk { is_system: true, text: Cow::Borrowed(line) });
+        } else if let Some(prev) = chunks.last_mut() {
+            let taken = std::mem::replace(&mut prev.text, Cow::Borrowed(""));
+            let mut owned = taken.into_owned();
+            owned.push('\n');
+            owned.push_str(line);
+            prev.text = Cow::Owned(owned);
+        }
+    }
+
+    let extracted: Vec<Extracted> = chunks
+        .into_par_iter()
+        .map(|c| extract_chunk(c, parse_attachments, user_re, system_re))
+        .collect();
+
+    if days_first.is_none() {
+        let numeric_dates: Vec<Vec<i32>> = extracted
+            .iter()
+            .map(|e| vec![e.first as i32, e.second as i32, e.year])
+            .collect();
+        days_first = days_before_months(&numeric_dates);
+    }
+
+    extracted
+        .into_iter()
+        .map(|e| finalize(e, days_first))
+        .collect()
+}
+
+fn extract_chunk(
+    chunk: Chunk<'_>,
+    parse_attachments: bool,
+    user_re: &Regex,
+    system_re: &Regex,
+) -> Extracted {
+    let regex = if chunk.is_system { system_re } else { user_re };
+    let caps = regex.captures(&chunk.text).unwrap();
+    let date_s = caps.get(1).map_or("", |m| m.as_str());
+    let time_s = caps.get(2).map_or("", |m| m.as_str());
+    let ampm_s = caps.get(3).map(|m| m.as_str());
+    let (author_s, message_s) = if chunk.is_system {
+        (None, caps.get(4).map_or("", |m| m.as_str()))
+    } else {
+        (
+            caps.get(4).map(|m| m.as_str()),
+            caps.get(5).map_or("", |m| m.as_str()),
+        )
+    };
+
+    let (first, second, year) = order_date_components(date_s);
+    let (mut hour, minute, second_of_minute) = parse_time_components(time_s);
+    if let Some(ampm_val) = ampm_s {
+        hour = apply_ampm(hour, &normalize_ampm(ampm_val));
+    }
+
+    let message = strip_rtl_and_trim_cow(message_s).into_owned();
+    let attachment = if parse_attachments {
+        parse_message_attachment(&message)
+    } else {
+        None
+    };
+
+    Extracted {
+        first,
+        second,
+        year,
+        hour,
+        minute,
+        second_of_minute,
+        author: author_s.map(|s| s.to_string()),
+        message,
+        attachment,
+    }
+}
+
+fn finalize(e: Extracted, days_first: Option<bool>) -> Message {
+    let (day_u, month_u) = if days_first == Some(false) {
+        (e.second, e.first)
+    } else {
+        (e.first, e.second)
+    };
+    let naive_date = chrono::NaiveDate::from_ymd_opt(e.year, month_u, day_u).unwrap();
+    let naive_time = chrono::NaiveTime::from_hms_opt(e.hour, e.minute, e.second_of_minute).unwrap();
+    let final_date = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+        naive_date.and_time(naive_time),
+        chrono::Utc,
+    );
+    Message {
+        date: final_date,
+        author: e.author,
+        message: e.message,
+        attachment: e.attachment,
+    }
+}
+
 /// Parses a message extracting the attachment if it's present.
 fn parse_message_attachment(message: &str) -> Option<Attachment> {
     REGEX_ATTACHMENT.captures(message).map(|caps| Attachment {
@@ -157,7 +309,7 @@ pub fn parse_messages(messages: &[RawMessage], options: &ParseStringOptions) -> 
                 if debug {
                     println!("🔍 DEBUG: Extracted components:\n - Date: '{}'\n - Time: '{}'\n - AM/PM: '{:?}'\n - Author: '{:?}'\n - Message (before cleanup): '{}'", date, time, ampm, author, message);
                 }
-                let message = message.replace('\u{200E}', "").replace('\u{200F}', "").trim().to_string();
+                let message = strip_rtl_and_trim(message);
                 (date, time, ampm, author, message)
             })
             .collect()
@@ -179,7 +331,7 @@ pub fn parse_messages(messages: &[RawMessage], options: &ParseStringOptions) -> 
                         caps.get(5).map_or("", |m| m.as_str()).to_string(),
                     )
                 };
-                let message = message.replace('\u{200E}', "").replace('\u{200F}', "").trim().to_string();
+                let message = strip_rtl_and_trim(message);
                 (date, time, ampm, author, message)
             })
             .collect()
@@ -192,8 +344,8 @@ pub fn parse_messages(messages: &[RawMessage], options: &ParseStringOptions) -> 
         let numeric_dates: Vec<Vec<i32>> = parsed
             .iter()
             .map(|(date, _, _, _, _)| {
-                let (d, m, y) = order_date_components(date);
-                vec![d.parse().unwrap(), m.parse().unwrap(), y.parse().unwrap()]
+                let (f, s, y) = order_date_components(date);
+                vec![f as i32, s as i32, y]
             })
             .collect();
         days_first = days_before_months(&numeric_dates);
@@ -202,99 +354,49 @@ pub fn parse_messages(messages: &[RawMessage], options: &ParseStringOptions) -> 
         }
     }
 
+    let build_message = |(date, time, ampm, author, message): (String, String, Option<String>, Option<String>, String)| -> Message {
+        let (day_u, month_u, year_i) = {
+            let (first, second, year) = order_date_components(&date);
+            if days_first == Some(false) {
+                (second, first, year)
+            } else {
+                (first, second, year)
+            }
+        };
+        let (mut hour_u, minute_u, second_u) = parse_time_components(&time);
+        if let Some(ampm_val) = ampm {
+            hour_u = apply_ampm(hour_u, &normalize_ampm(&ampm_val));
+        }
+        let naive_date = chrono::NaiveDate::from_ymd_opt(year_i, month_u, day_u).unwrap();
+        let naive_time = chrono::NaiveTime::from_hms_opt(hour_u, minute_u, second_u).unwrap();
+        let final_date = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+            naive_date.and_time(naive_time),
+            chrono::Utc,
+        );
+        let attachment = if parse_attachments {
+            parse_message_attachment(&message)
+        } else {
+            None
+        };
+        Message {
+            date: final_date,
+            author,
+            message,
+            attachment,
+        }
+    };
+
     let final_messages: Vec<Message> = if debug {
         parsed
             .into_iter()
             .enumerate()
-            .map(|(msg_idx, (date, time, ampm, author, message))| {
-                if debug {
-                    println!("🔍 DEBUG: Creating final message object {}", msg_idx + 1);
-                }
-                // existing logic here (same as before)
-                let (day, month, year) = {
-                    let (d, m, y) = order_date_components(&date);
-                    if days_first == Some(false) {
-                        (m, d, y)
-                    } else {
-                        (d, m, y)
-                    }
-                };
-                let (year, month, day) = normalize_date(&year, &month, &day);
-                let time_normalized = if let Some(ampm_val) = ampm {
-                    normalize_time(&convert_time_12_to_24(&time, &normalize_ampm(&ampm_val)))
-                } else {
-                    normalize_time(&time)
-                };
-                if debug {
-                    println!("🔍 DEBUG: Date components: day={}, month={}, year={}", day, month, year);
-                    println!("🔍 DEBUG: Time normalized: {}", time_normalized);
-                }
-                let final_date = {
-                    let day_u: u32 = day.parse().unwrap_or(1);
-                    let month_u: u32 = month.parse().unwrap_or(1);
-                    let year_i: i32 = year.parse().unwrap_or(1970);
-                    let mut time_split = time_normalized.split(':');
-                    let hour_u: u32 = time_split.next().unwrap_or("0").parse().unwrap_or(0);
-                    let minute_u: u32 = time_split.next().unwrap_or("0").parse().unwrap_or(0);
-                    let second_u: u32 = time_split.next().unwrap_or("0").parse().unwrap_or(0);
-                    let date = chrono::NaiveDate::from_ymd_opt(year_i, month_u, day_u).unwrap();
-                    let time = chrono::NaiveTime::from_hms_opt(hour_u, minute_u, second_u).unwrap();
-                    let naive_dt = date.and_time(time);
-                    chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive_dt, chrono::Utc)
-                };
-                let mut final_object = Message {
-                    date: final_date,
-                    author: author.clone(),
-                    message: message.clone(),
-                    attachment: None,
-                };
-                if parse_attachments {
-                    final_object.attachment = parse_message_attachment(&message);
-                }
-                final_object
+            .map(|(msg_idx, tuple)| {
+                println!("🔍 DEBUG: Creating final message object {}", msg_idx + 1);
+                build_message(tuple)
             })
             .collect()
     } else {
-        parsed
-            .into_par_iter()
-            .map(|(date, time, ampm, author, message)| {
-                let (day, month, year) = {
-                    let (d, m, y) = order_date_components(&date);
-                    if days_first == Some(false) {
-                        (m, d, y)
-                    } else {
-                        (d, m, y)
-                    }
-                };
-                let (year, month, day) = normalize_date(&year, &month, &day);
-                let time_normalized = if let Some(ampm_val) = ampm {
-                    normalize_time(&convert_time_12_to_24(&time, &normalize_ampm(&ampm_val)))
-                } else {
-                    normalize_time(&time)
-                };
-                let day_u: u32 = day.parse().unwrap_or(1);
-                let month_u: u32 = month.parse().unwrap_or(1);
-                let year_i: i32 = year.parse().unwrap_or(1970);
-                let mut time_split = time_normalized.split(':');
-                let hour_u: u32 = time_split.next().unwrap_or("0").parse().unwrap_or(0);
-                let minute_u: u32 = time_split.next().unwrap_or("0").parse().unwrap_or(0);
-                let second_u: u32 = time_split.next().unwrap_or("0").parse().unwrap_or(0);
-                let date = chrono::NaiveDate::from_ymd_opt(year_i, month_u, day_u).unwrap();
-                let time = chrono::NaiveTime::from_hms_opt(hour_u, minute_u, second_u).unwrap();
-                let naive_dt = date.and_time(time);
-                let final_date = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive_dt, chrono::Utc);
-                let mut final_object = Message {
-                    date: final_date,
-                    author: author.clone(),
-                    message: message.clone(),
-                    attachment: None,
-                };
-                if parse_attachments {
-                    final_object.attachment = parse_message_attachment(&message);
-                }
-                final_object
-            })
-            .collect()
+        parsed.into_par_iter().map(build_message).collect()
     };
 
     if debug {

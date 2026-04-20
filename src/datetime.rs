@@ -1,4 +1,3 @@
-use regex::Regex;
 use std::collections::HashMap;
 
 /// Takes an array of numeric dates and tries to understand if the days come
@@ -100,89 +99,51 @@ pub fn days_before_months(numeric_dates: &[Vec<i32>]) -> Option<bool> {
         .or_else(|| change_frequency_analysis(numeric_dates))
 }
 
-/// Takes `year`, `month` and `day` as strings and pads them to `4`, `2`, `2`
-/// digits respectively.
-pub fn normalize_date(year: &str, month: &str, day: &str) -> (String, String, String) {
-    // 2 digit years are assumed to be in the 2000-2099 range
-    let normalized_year = if year.len() <= 2 {
-        format!("20{:0>2}", year)
-    } else {
-        year.to_string()
-    };
-
-    (
-        normalized_year,
-        format!("{:0>2}", month),
-        format!("{:0>2}", day),
-    )
-}
-
-/// Pushes the longest number in a date to the end, if there is one. Necessary to
-/// ensure the year is the last number.
-pub fn order_date_components(date: &str) -> (String, String, String) {
-    let parts: Vec<&str> = date
-        .split(|c| c == '-' || c == '/' || c == '.')
-        .map(|s| s.trim())
-        .collect();
-    let a = parts[0];
-    let b = parts[1];
-    let c = parts[2];
+pub fn order_date_components(date: &str) -> (u32, u32, i32) {
+    let mut iter = date
+        .split(|c: char| c == '-' || c == '/' || c == '.')
+        .map(str::trim);
+    let a = iter.next().unwrap_or("");
+    let b = iter.next().unwrap_or("");
+    let c = iter.next().unwrap_or("");
 
     let max_len = a.len().max(b.len()).max(c.len());
 
-    if c.len() == max_len {
-        (a.to_string(), b.to_string(), c.to_string())
+    let (first_s, second_s, year_s) = if c.len() == max_len {
+        (a, b, c)
     } else if b.len() == max_len {
-        (a.to_string(), c.to_string(), b.to_string())
+        (a, c, b)
     } else {
-        (b.to_string(), c.to_string(), a.to_string())
-    }
-}
-
-/// Converts time from 12 hour format to 24 hour format.
-pub fn convert_time_12_to_24(time: &str, ampm: &str) -> String {
-    let re = Regex::new(r"[:.]").unwrap();
-    let parts: Vec<&str> = re.split(time).collect();
-
-    let mut hours = parts[0].parse::<i32>().unwrap();
-    let minutes = parts[1];
-    let seconds = if parts.len() > 2 {
-        Some(parts[2])
-    } else {
-        None
+        (b, c, a)
     };
 
-    if hours == 12 {
-        hours = 0;
-    }
+    let first: u32 = first_s.parse().unwrap_or(1);
+    let second: u32 = second_s.parse().unwrap_or(1);
+    let year_raw: i32 = year_s.parse().unwrap_or(1970);
+    let year = if year_s.len() <= 2 { 2000 + year_raw } else { year_raw };
 
-    if ampm == "PM" {
-        hours += 12;
-    }
-
-    if let Some(seconds) = seconds {
-        format!("{:02}:{}:{}", hours, minutes, seconds)
-    } else {
-        format!("{:02}:{}", hours, minutes)
-    }
+    (first, second, year)
 }
 
-/// Normalizes a time string to have the following format: `hh:mm:ss`.
-pub fn normalize_time(time: &str) -> String {
-    let re = Regex::new(r"[:.]").unwrap();
-    let parts: Vec<&str> = re.split(time).collect();
+pub fn parse_time_components(time: &str) -> (u32, u32, u32) {
+    let mut iter = time.split(|c: char| c == ':' || c == '.');
+    let h = iter.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let m = iter.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let s = iter.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (h, m, s)
+}
 
-    let hours = parts[0];
-    let minutes = parts[1];
-    let seconds = if parts.len() > 2 { parts[2] } else { "00" };
-
-    format!("{:0>2}:{}:{}", hours, minutes, seconds)
+pub fn apply_ampm(hour: u32, ampm: &str) -> u32 {
+    let base = if hour == 12 { 0 } else { hour };
+    if ampm == "PM" { base + 12 } else { base }
 }
 
 /// Normalizes `am` / `a.m.` / etc. to `AM` (uppercase, no other characters).
 pub fn normalize_ampm(ampm: &str) -> String {
-    ampm.replace(|c: char| !c.is_alphabetic(), "")
-        .to_uppercase()
+    ampm.chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(|c| c.to_uppercase())
+        .collect()
 }
 
 /// Checks that the number at a certain index of an array is greater than a
@@ -202,13 +163,12 @@ pub fn is_negative(number: i32) -> bool {
 /// value at the index provided.
 pub fn group_array_by_value_at_index<T: Clone>(array: &[Vec<T>], index: usize) -> Vec<Vec<Vec<T>>>
 where
-    T: std::cmp::Eq + std::hash::Hash + ToString,
+    T: std::cmp::Eq + std::hash::Hash,
 {
-    let mut map: HashMap<String, Vec<Vec<T>>> = HashMap::new();
+    let mut map: HashMap<&T, Vec<Vec<T>>> = HashMap::new();
 
     for item in array {
-        let key = format!("_{}", item[index].to_string());
-        map.entry(key).or_default().push(item.clone());
+        map.entry(&item[index]).or_default().push(item.clone());
     }
 
     map.into_values().collect()
@@ -258,21 +218,31 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_date() {
-        let expected = ("2011".to_string(), "03".to_string(), "04".to_string());
-
-        assert_eq!(normalize_date("11", "3", "4"), expected);
-        assert_eq!(normalize_date("2011", "03", "04"), expected);
+    fn test_order_date_components() {
+        assert_eq!(order_date_components("3/4/2011"), (3, 4, 2011));
+        assert_eq!(order_date_components("2011/4/3"), (4, 3, 2011));
+        assert_eq!(order_date_components("4/2011/3"), (4, 3, 2011));
+        assert_eq!(order_date_components("11/3/4"), (3, 4, 2011));
+        assert_eq!(order_date_components("03.04.2011"), (3, 4, 2011));
+        assert_eq!(order_date_components("03- 04- 2011"), (3, 4, 2011));
     }
 
     #[test]
-    fn test_convert_time_12_to_24() {
-        assert_eq!(convert_time_12_to_24("12:00", "PM"), "12:00");
-        assert_eq!(convert_time_12_to_24("12:00", "AM"), "00:00");
-        assert_eq!(convert_time_12_to_24("05:06", "PM"), "17:06");
-        assert_eq!(convert_time_12_to_24("07:19", "AM"), "07:19");
-        assert_eq!(convert_time_12_to_24("01:02:34", "PM"), "13:02:34");
-        assert_eq!(convert_time_12_to_24("02:04:54", "AM"), "02:04:54");
+    fn test_parse_time_components() {
+        assert_eq!(parse_time_components("12:34"), (12, 34, 0));
+        assert_eq!(parse_time_components("1:23:45"), (1, 23, 45));
+        assert_eq!(parse_time_components("12:34:56"), (12, 34, 56));
+        assert_eq!(parse_time_components("01.02.34"), (1, 2, 34));
+    }
+
+    #[test]
+    fn test_apply_ampm() {
+        assert_eq!(apply_ampm(12, "PM"), 12);
+        assert_eq!(apply_ampm(12, "AM"), 0);
+        assert_eq!(apply_ampm(5, "PM"), 17);
+        assert_eq!(apply_ampm(7, "AM"), 7);
+        assert_eq!(apply_ampm(1, "PM"), 13);
+        assert_eq!(apply_ampm(2, "AM"), 2);
     }
 
     #[test]
@@ -285,13 +255,6 @@ mod tests {
         assert_eq!(normalize_ampm("p.m."), "PM");
         assert_eq!(normalize_ampm("A.M."), "AM");
         assert_eq!(normalize_ampm("P.M."), "PM");
-    }
-
-    #[test]
-    fn test_normalize_time() {
-        assert_eq!(normalize_time("12:34"), "12:34:00");
-        assert_eq!(normalize_time("1:23:45"), "01:23:45");
-        assert_eq!(normalize_time("12:34:56"), "12:34:56");
     }
 
     #[test]

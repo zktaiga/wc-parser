@@ -3,7 +3,7 @@ pub mod datetime;
 pub mod parser;
 pub mod models;
 
-use crate::parser::{parse_messages};
+use crate::parser::{make_array_of_messages_with_debug, parse_lines, parse_messages};
 use crate::models::{Message, ParseStringOptions};
 
 use std::fs::File;
@@ -14,16 +14,17 @@ use memmap2::Mmap;
 pub fn parse_string(s: &str, options: Option<ParseStringOptions>) -> Result<Vec<Message>, String> {
     let lines: Vec<&str> = s.split('\n').collect();
     let opts = options.unwrap_or_default();
-    let debug = opts.debug;
-    
-    if debug {
+
+    if opts.debug {
         println!("🔍 DEBUG: parse_string called with {} characters", s.len());
         println!("🔍 DEBUG: Split into {} lines", lines.len());
         println!("🔍 DEBUG: Options: {:?}", opts);
         println!("🔍 DEBUG: =====================================");
+        let raw = make_array_of_messages_with_debug(&lines, true);
+        Ok(parse_messages(&raw, &opts))
+    } else {
+        Ok(parse_lines(&lines, &opts))
     }
-    
-    Ok(parse_messages(&parser::make_array_of_messages_with_debug(&lines, debug), &opts))
 }
 
 /// Convenience helper that memory-maps a chat export file and parses it without
