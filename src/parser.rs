@@ -201,9 +201,7 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
                 days_first = Some(true);
             }
         }
-        let is_system = if header.and_then(|(_, _, body)| split_author(body)).is_some()
-            || REGEX_USER.is_match(line)
-        {
+        let is_system = if header.is_some() || REGEX_USER.is_match(line) {
             false
         } else if REGEX_SYSTEM.is_match(line) {
             true
@@ -244,11 +242,17 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
 }
 
 fn extract_chunk(chunk: Chunk<'_>, parse_attachments: bool) -> Extracted {
-    if !chunk.is_system
-        && let Some((date, time, body)) = bracketed(chunk.text)
-        && let Some((author, message)) = split_author(body)
-    {
-        return build_extracted(date, time, None, Some(author), message, parse_attachments);
+    if let Some((date, time, body)) = bracketed(chunk.text) {
+        // A colon on a continuation line must not turn a system event into a user message.
+        let first_line = body.split_once('\n').map_or(body, |(line, _)| line);
+        if let Some((author, rest)) = split_author(first_line) {
+            let message = &body[first_line.len() - rest.len()..];
+            return build_extracted(date, time, None, Some(author), message, parse_attachments);
+        }
+        let line = &chunk.text[..chunk.text.len() - body.len() + first_line.len()];
+        if !REGEX_USER.is_match(line) {
+            return build_extracted(date, time, None, None, body, parse_attachments);
+        }
     }
     let regex = if chunk.is_system { &*REGEX_SYSTEM } else { &*REGEX_USER };
     let caps = regex.captures(chunk.text).unwrap();
