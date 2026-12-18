@@ -2,7 +2,6 @@ use crate::datetime::{apply_ampm, days_before_months, normalize_ampm, order_date
 use crate::models::{Attachment, Message, ParseStringOptions, RawMessage};
 use rayon::prelude::*;
 use regex::Regex;
-use std::borrow::Cow;
 use std::sync::LazyLock;
 
 const SHARED_PATTERN: &str = r"^(?:\u{200E}|\u{200F})*\[?(\d{1,4}[-/.]\s?\d{1,4}[-/.]\s?\d{1,4})[,.]?\s\D*?(\d{1,2}[.:]\d{1,2}(?:[.:]\d{1,2})?)(?:(?:\s|\u{202F})([AaPp](?:\.\s?|\s?)[Mm]\.?))?\]?(?:\s-|:)?\s";
@@ -111,22 +110,13 @@ fn strip_rtl_and_trim(message: String) -> String {
     }
 }
 
-fn strip_rtl_and_trim_cow(message: &str) -> Cow<'_, str> {
-    let has_rtl = message.contains('\u{200E}') || message.contains('\u{200F}');
-    if has_rtl {
-        let cleaned: String = message
-            .chars()
-            .filter(|&c| c != '\u{200E}' && c != '\u{200F}')
-            .collect();
-        Cow::Owned(cleaned.trim().to_string())
-    } else {
-        let trimmed = message.trim();
-        if trimmed.len() == message.len() {
-            Cow::Borrowed(message)
-        } else {
-            Cow::Borrowed(trimmed)
-        }
+fn clean_message(message: &str) -> String {
+    let trimmed = message.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}'));
+    let mut result = trimmed.to_owned();
+    if trimmed.as_bytes().contains(&0xe2) {
+        result.retain(|c| !matches!(c, '\u{200e}' | '\u{200f}'));
     }
+    result
 }
 
 // Common bracketed exports have an unambiguous header. Leave other formats
@@ -281,7 +271,7 @@ fn build_extracted(
         hour = apply_ampm(hour, &normalize_ampm(ampm_val));
     }
 
-    let message = strip_rtl_and_trim_cow(message_s).into_owned();
+    let message = clean_message(message_s);
     let attachment = if parse_attachments {
         parse_message_attachment(&message)
     } else {
