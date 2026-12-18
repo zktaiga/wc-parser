@@ -1,0 +1,10 @@
+{
+  "name": "wc-parser-bench-runner-js",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "CLI wrapper around whatsapp-chat-parser for cross-library benchmarking. See ../README.md.",
+  "dependencies": {
+    "whatsapp-chat-parser": "4.0.2"
+  }
+}

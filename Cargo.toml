@@ -13,7 +13,6 @@ chrono = "0.4.44"
 regex = "1.12.3"
 rayon = "1.12.0"
 memmap2 = "0.9.10"
-# UI dependencies moved to examples/interactive_cli/
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -22,10 +21,10 @@ criterion = { version = "0.5", features = ["html_reports"] }
 name = "main"
 path = "examples/main.rs"
 
+[[example]]
+name = "bench_runner"
+path = "benches/compare/bench_runner.rs"
+
 [[bench]]
 name = "parse"
 harness = false
-
-# Interactive CLI is now a separate workspace member
-# Run with: cd examples/interactive_cli && cargo run <chat_file>
-

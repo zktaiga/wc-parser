@@ -1,9 +1,15 @@
 
 # Rust
-/target/
+target/
+/target-bench/
 **/*.rs.bk
 /src/bin/
 
 # Local bench artifacts
 /bench_results/
-/_chat.txt
+/benches/compare/runner-js/node_modules/
+
+# Private WhatsApp exports and attachments
+_chat.txt
+WhatsApp Chat*.zip
+/examples/interactive_cli/whatsapp/
