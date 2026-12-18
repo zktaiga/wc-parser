@@ -129,6 +129,43 @@ fn strip_rtl_and_trim_cow(message: &str) -> Cow<'_, str> {
     }
 }
 
+// Common bracketed exports have an unambiguous header. Leave other formats
+// (including AM/PM and Unicode digits) to the general regex parser.
+fn bracketed(line: &str) -> Option<(&str, &str, &str)> {
+    let text = line.trim_start_matches(['\u{200e}', '\u{200f}']).strip_prefix('[')?;
+    let b = text.as_bytes();
+    if b.len() < 18 {
+        return None;
+    }
+    let a = if b[1] == b'/' { 1 } else { 2 };
+    let c = a + if b[a + 2] == b'/' { 2 } else { 3 };
+    let end = c + 3;
+    if b.len() < end + 12 || b[a] != b'/' || b[c] != b'/'
+        || &b[end..end + 2] != b", "
+        || !b[..a].iter().all(u8::is_ascii_digit)
+        || !b[a + 1..c].iter().all(u8::is_ascii_digit)
+        || !b[c + 1..end].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let t = &b[end + 2..];
+    if t[2] != b':' || t[5] != b':' || &t[8..10] != b"] "
+        || ![t[0], t[1], t[3], t[4], t[6], t[7]].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    Some((&text[..end], &text[end + 2..end + 10], &text[end + 12..]))
+}
+
+fn split_author(body: &str) -> Option<(&str, &str)> {
+    let pos = body.find(':')?;
+    if pos == 0 {
+        return None;
+    }
+    let rest = body[pos + 1..].strip_prefix(char::is_whitespace)?;
+    Some((&body[..pos], rest))
+}
+
 struct Chunk<'a> {
     is_system: bool,
     text: Cow<'a, str>,
@@ -156,7 +193,7 @@ pub(crate) fn parse_lines(lines: &[&str], options: &ParseStringOptions) -> Vec<M
     let mut chunks: Vec<Chunk<'_>> = Vec::with_capacity(lines.len());
 
     for &line in lines {
-        if user_re.is_match(line) {
+        if bracketed(line).and_then(|(_, _, body)| split_author(body)).is_some() || user_re.is_match(line) {
             chunks.push(Chunk { is_system: false, text: Cow::Borrowed(line) });
         } else if system_re.is_match(line) {
             chunks.push(Chunk { is_system: true, text: Cow::Borrowed(line) });
@@ -174,6 +211,13 @@ pub(crate) fn parse_lines(lines: &[&str], options: &ParseStringOptions) -> Vec<M
         .map(|c| extract_chunk(c, parse_attachments, user_re, system_re))
         .collect();
 
+    if days_first.is_none() {
+        if extracted.iter().any(|e| e.first > 12) {
+            days_first = Some(true);
+        } else if extracted.iter().any(|e| e.second > 12) {
+            days_first = Some(false);
+        }
+    }
     if days_first.is_none() {
         let numeric_dates: Vec<Vec<i32>> = extracted
             .iter()
@@ -194,6 +238,12 @@ fn extract_chunk(
     user_re: &Regex,
     system_re: &Regex,
 ) -> Extracted {
+    if !chunk.is_system
+        && let Some((date, time, body)) = bracketed(&chunk.text)
+        && let Some((author, message)) = split_author(body)
+    {
+        return build_extracted(date, time, None, Some(author), message, parse_attachments);
+    }
     let regex = if chunk.is_system { system_re } else { user_re };
     let caps = regex.captures(&chunk.text).unwrap();
     let date_s = caps.get(1).map_or("", |m| m.as_str());
@@ -208,6 +258,13 @@ fn extract_chunk(
         )
     };
 
+    build_extracted(date_s, time_s, ampm_s, author_s, message_s, parse_attachments)
+}
+
+fn build_extracted(
+    date_s: &str, time_s: &str, ampm_s: Option<&str>, author_s: Option<&str>,
+    message_s: &str, parse_attachments: bool,
+) -> Extracted {
     let (first, second, year) = order_date_components(date_s);
     let (mut hour, minute, second_of_minute) = parse_time_components(time_s);
     if let Some(ampm_val) = ampm_s {
