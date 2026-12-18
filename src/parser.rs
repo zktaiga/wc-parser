@@ -168,7 +168,7 @@ fn split_author(body: &str) -> Option<(&str, &str)> {
 
 struct Chunk<'a> {
     is_system: bool,
-    text: Cow<'a, str>,
+    text: &'a str,
 }
 
 struct Extracted {
@@ -183,27 +183,34 @@ struct Extracted {
     attachment: Option<Attachment>,
 }
 
-pub(crate) fn parse_lines(lines: &[&str], options: &ParseStringOptions) -> Vec<Message> {
+pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Message> {
     let mut days_first = options.days_first;
     let parse_attachments = options.parse_attachments;
 
     let user_re = &*REGEX_USER;
     let system_re = &*REGEX_SYSTEM;
-
-    let mut chunks: Vec<Chunk<'_>> = Vec::with_capacity(lines.len());
-
-    for &line in lines {
-        if bracketed(line).and_then(|(_, _, body)| split_author(body)).is_some() || user_re.is_match(line) {
-            chunks.push(Chunk { is_system: false, text: Cow::Borrowed(line) });
+    let mut chunks = Vec::with_capacity(input.len() / 48);
+    let mut offset = 0;
+    let mut previous = None;
+    for line in input.split('\n') {
+        let start = offset;
+        offset += line.len() + 1;
+        let is_system = if bracketed(line).and_then(|(_, _, body)| split_author(body)).is_some()
+            || user_re.is_match(line)
+        {
+            false
         } else if system_re.is_match(line) {
-            chunks.push(Chunk { is_system: true, text: Cow::Borrowed(line) });
-        } else if let Some(prev) = chunks.last_mut() {
-            let taken = std::mem::replace(&mut prev.text, Cow::Borrowed(""));
-            let mut owned = taken.into_owned();
-            owned.push('\n');
-            owned.push_str(line);
-            prev.text = Cow::Owned(owned);
+            true
+        } else {
+            continue;
+        };
+        // Continuations are already contiguous in the original export.
+        if let Some((from, system)) = previous.replace((start, is_system)) {
+            chunks.push(Chunk { is_system: system, text: &input[from..start - 1] });
         }
+    }
+    if let Some((from, system)) = previous {
+        chunks.push(Chunk { is_system: system, text: &input[from..] });
     }
 
     let extracted: Vec<Extracted> = chunks
@@ -239,13 +246,13 @@ fn extract_chunk(
     system_re: &Regex,
 ) -> Extracted {
     if !chunk.is_system
-        && let Some((date, time, body)) = bracketed(&chunk.text)
+        && let Some((date, time, body)) = bracketed(chunk.text)
         && let Some((author, message)) = split_author(body)
     {
         return build_extracted(date, time, None, Some(author), message, parse_attachments);
     }
     let regex = if chunk.is_system { system_re } else { user_re };
-    let caps = regex.captures(&chunk.text).unwrap();
+    let caps = regex.captures(chunk.text).unwrap();
     let date_s = caps.get(1).map_or("", |m| m.as_str());
     let time_s = caps.get(2).map_or("", |m| m.as_str());
     let ampm_s = caps.get(3).map(|m| m.as_str());
@@ -313,6 +320,10 @@ fn finalize(e: Extracted, days_first: Option<bool>) -> Message {
 
 /// Parses a message extracting the attachment if it's present.
 fn parse_message_attachment(message: &str) -> Option<Attachment> {
+    // Both supported syntaxes end with a closing delimiter.
+    if !message.contains(['>', ')']) {
+        return None;
+    }
     REGEX_ATTACHMENT.captures(message).map(|caps| Attachment {
         file_name: caps
             .get(1)

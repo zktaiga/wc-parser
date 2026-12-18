@@ -13,6 +13,27 @@ const CHAT_EXAMPLE: &str = r#"06/03/2017, 00:45 - Messages to this group are now
 Is everything alright?"#;
 
 #[test]
+fn bracketed_and_mixed_exports_match_regex_parser() {
+    use wc_parser::parser::{make_array_of_messages, parse_messages};
+    let input = concat!(
+        "ignored preamble\n",
+        "[2/1/24, 01:02:03] Alice: hello\r\n",
+        "second line\n\n",
+        "\u{200e}[13/10/24, 23:59:59] Bob:\u{202f}<attached: file.jpg>\n",
+        "[14/10/24, 00:00:00] system event\n",
+        "continuation: still system\n",
+        "[15/10/24, 10:11:12] A:B: file.png (attached)\n",
+        "16/10/2024, 12:30 - Carol: end\n",
+    );
+    let raw = make_array_of_messages(&input.split('\n').collect::<Vec<_>>());
+    for days_first in [None, Some(true)] {
+        let opts = ParseStringOptions { days_first, parse_attachments: true, debug: false };
+        let expected = parse_messages(&raw, &opts);
+        assert_eq!(parse_string(input, Some(opts)).unwrap(), expected);
+    }
+}
+
+#[test]
 fn test_parse_string_empty() {
     assert_eq!(parse_string("", None).unwrap().len(), 0);
 }

@@ -12,10 +12,10 @@ use std::path::Path;
 use memmap2::Mmap;
 
 pub fn parse_string(s: &str, options: Option<ParseStringOptions>) -> Result<Vec<Message>, String> {
-    let lines: Vec<&str> = s.split('\n').collect();
     let opts = options.unwrap_or_default();
 
     if opts.debug {
+        let lines: Vec<&str> = s.split('\n').collect();
         println!("🔍 DEBUG: parse_string called with {} characters", s.len());
         println!("🔍 DEBUG: Split into {} lines", lines.len());
         println!("🔍 DEBUG: Options: {:?}", opts);
@@ -23,7 +23,7 @@ pub fn parse_string(s: &str, options: Option<ParseStringOptions>) -> Result<Vec<
         let raw = make_array_of_messages_with_debug(&lines, true);
         Ok(parse_messages(&raw, &opts))
     } else {
-        Ok(parse_lines(&lines, &opts))
+        Ok(parse_lines(s, &opts))
     }
 }
 
