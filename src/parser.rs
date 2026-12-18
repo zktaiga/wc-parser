@@ -122,14 +122,16 @@ fn clean_message(message: &str) -> String {
 // Common bracketed exports have an unambiguous header. Leave other formats
 // (including AM/PM and Unicode digits) to the general regex parser.
 fn bracketed(line: &str) -> Option<(&str, &str, &str)> {
-    let text = line.trim_start_matches(['\u{200e}', '\u{200f}']).strip_prefix('[')?;
+    let text = line.strip_prefix('[').or_else(|| {
+        line.trim_start_matches(['\u{200e}', '\u{200f}']).strip_prefix('[')
+    })?;
     let b = text.as_bytes();
     if b.len() < 18 {
         return None;
     }
     let a = if b[1] == b'/' { 1 } else { 2 };
     let c = a + if b[a + 2] == b'/' { 2 } else { 3 };
-    let end = c + 3;
+    let end = c + if b[c + 3] == b',' { 3 } else { 5 };
     if b.len() < end + 12 || b[a] != b'/' || b[c] != b'/'
         || &b[end..end + 2] != b", "
         || !b[..a].iter().all(u8::is_ascii_digit)
@@ -148,7 +150,7 @@ fn bracketed(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn split_author(body: &str) -> Option<(&str, &str)> {
-    let pos = body.find(':')?;
+    let pos = memchr::memchr(b':', body.as_bytes())?;
     if pos == 0 {
         return None;
     }
@@ -221,7 +223,7 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
 
 fn extract_chunk(text: &str, parse_attachments: bool) -> Extracted {
     // Classify on the first physical line, not on the continuation text.
-    let first_line = text.split_once('\n').map_or(text, |(line, _)| line);
+    let first_line = memchr::memchr(b'\n', text.as_bytes()).map_or(text, |end| &text[..end]);
     if let Some((date, time, body)) = bracketed(first_line)
         && let Some((author, rest)) = split_author(body)
     {

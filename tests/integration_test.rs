@@ -23,6 +23,7 @@ fn bracketed_and_mixed_exports_match_regex_parser() {
         "[14/10/24, 00:00:00] system event\n",
         "continuation: still system\n",
         "[15/10/24, 10:11:12] A:B: file.png (attached)\n",
+        "[15/10/2024, 10:11:13] A: \u{200e}one\u{200f} two\u{200e}\n",
         "16/10/2024, 12:30 - Carol: end\n",
     );
     let raw = make_array_of_messages(&input.split('\n').collect::<Vec<_>>());
