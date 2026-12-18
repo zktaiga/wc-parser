@@ -174,9 +174,10 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
 
     let mut starts = Vec::with_capacity(input.len() / 48 + 1);
     let mut offset = 0;
-    for line in input.split('\n') {
+    for end in memchr::memchr_iter(b'\n', input.as_bytes()).chain([input.len()]) {
         let start = offset;
-        offset += line.len() + 1;
+        let line = &input[start..end];
+        offset = end + 1;
         let header = bracketed(line);
         // A first component above 12 takes precedence over all other evidence.
         if days_first.is_none() && let Some((date, _, _)) = header {
@@ -298,7 +299,7 @@ fn finalize(e: Extracted, days_first: Option<bool>) -> Message {
 /// Parses a message extracting the attachment if it's present.
 fn parse_message_attachment(message: &str) -> Option<Attachment> {
     // Both supported syntaxes end with a closing delimiter.
-    if !message.contains(['>', ')']) {
+    if memchr::memchr2(b'>', b')', message.as_bytes()).is_none() {
         return None;
     }
     REGEX_ATTACHMENT.captures(message).map(|caps| Attachment {

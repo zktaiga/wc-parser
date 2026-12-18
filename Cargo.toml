@@ -12,6 +12,7 @@ repository = "https://github.com/zktaiga/wc-parser"
 chrono = "0.4.44"
 regex = "1.12.3"
 rayon = "1.12.0"
+memchr = "2"
 memmap2 = "0.9.10"
 
 [dev-dependencies]
