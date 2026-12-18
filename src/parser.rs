@@ -187,19 +187,25 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
     let mut days_first = options.days_first;
     let parse_attachments = options.parse_attachments;
 
-    let user_re = &*REGEX_USER;
-    let system_re = &*REGEX_SYSTEM;
     let mut chunks = Vec::with_capacity(input.len() / 48);
     let mut offset = 0;
     let mut previous = None;
     for line in input.split('\n') {
         let start = offset;
         offset += line.len() + 1;
-        let is_system = if bracketed(line).and_then(|(_, _, body)| split_author(body)).is_some()
-            || user_re.is_match(line)
+        let header = bracketed(line);
+        // A first component above 12 takes precedence over all other evidence.
+        if days_first.is_none() && let Some((date, _, _)) = header {
+            let b = date.as_bytes();
+            if b[1] != b'/' && &b[..2] > b"12" {
+                days_first = Some(true);
+            }
+        }
+        let is_system = if header.and_then(|(_, _, body)| split_author(body)).is_some()
+            || REGEX_USER.is_match(line)
         {
             false
-        } else if system_re.is_match(line) {
+        } else if REGEX_SYSTEM.is_match(line) {
             true
         } else {
             continue;
@@ -213,19 +219,17 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
         chunks.push(Chunk { is_system: system, text: &input[from..] });
     }
 
-    let extracted: Vec<Extracted> = chunks
-        .into_par_iter()
-        .map(|c| extract_chunk(c, parse_attachments, user_re, system_re))
-        .collect();
-
-    if days_first.is_none() {
-        if extracted.iter().any(|e| e.first > 12) {
-            days_first = Some(true);
-        } else if extracted.iter().any(|e| e.second > 12) {
-            days_first = Some(false);
-        }
+    let extracted = chunks.into_par_iter().map(|c| extract_chunk(c, parse_attachments));
+    if days_first.is_some() {
+        return extracted.map(|e| finalize(e, days_first)).collect();
     }
-    if days_first.is_none() {
+    let extracted: Vec<Extracted> = extracted.collect();
+
+    if extracted.iter().any(|e| e.first > 12) {
+        days_first = Some(true);
+    } else if extracted.iter().any(|e| e.second > 12) {
+        days_first = Some(false);
+    } else {
         let numeric_dates: Vec<Vec<i32>> = extracted
             .iter()
             .map(|e| vec![e.first as i32, e.second as i32, e.year])
@@ -239,19 +243,14 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
         .collect()
 }
 
-fn extract_chunk(
-    chunk: Chunk<'_>,
-    parse_attachments: bool,
-    user_re: &Regex,
-    system_re: &Regex,
-) -> Extracted {
+fn extract_chunk(chunk: Chunk<'_>, parse_attachments: bool) -> Extracted {
     if !chunk.is_system
         && let Some((date, time, body)) = bracketed(chunk.text)
         && let Some((author, message)) = split_author(body)
     {
         return build_extracted(date, time, None, Some(author), message, parse_attachments);
     }
-    let regex = if chunk.is_system { system_re } else { user_re };
+    let regex = if chunk.is_system { &*REGEX_SYSTEM } else { &*REGEX_USER };
     let caps = regex.captures(chunk.text).unwrap();
     let date_s = caps.get(1).map_or("", |m| m.as_str());
     let time_s = caps.get(2).map_or("", |m| m.as_str());
