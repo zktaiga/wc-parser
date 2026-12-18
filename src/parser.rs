@@ -228,7 +228,16 @@ fn extract_chunk(text: &str, parse_attachments: bool) -> Extracted {
         && let Some((author, rest)) = split_author(body)
     {
         let message = &text[first_line.len() - rest.len()..];
-        return build_extracted(date, time, None, Some(author), message, parse_attachments);
+        // The header check guarantees exactly HH:MM:SS with ASCII digits.
+        let digits = time.as_bytes();
+        let pair = |i: usize| u32::from(digits[i] - b'0') * 10 + u32::from(digits[i + 1] - b'0');
+        return build_extracted(
+            order_date_components(date),
+            (pair(0), pair(3), pair(6)),
+            Some(author),
+            message,
+            parse_attachments,
+        );
     }
     let is_system = !REGEX_USER.is_match(first_line);
     let regex = if is_system { &*REGEX_SYSTEM } else { &*REGEX_USER };
@@ -245,19 +254,26 @@ fn extract_chunk(text: &str, parse_attachments: bool) -> Extracted {
         )
     };
 
-    build_extracted(date_s, time_s, ampm_s, author_s, message_s, parse_attachments)
+    let (mut hour, minute, second) = parse_time_components(time_s);
+    if let Some(ampm) = ampm_s {
+        hour = apply_ampm(hour, &normalize_ampm(ampm));
+    }
+    build_extracted(
+        order_date_components(date_s),
+        (hour, minute, second),
+        author_s,
+        message_s,
+        parse_attachments,
+    )
 }
 
 fn build_extracted(
-    date_s: &str, time_s: &str, ampm_s: Option<&str>, author_s: Option<&str>,
-    message_s: &str, parse_attachments: bool,
+    (first, second, year): (u32, u32, i32),
+    (hour, minute, second_of_minute): (u32, u32, u32),
+    author_s: Option<&str>,
+    message_s: &str,
+    parse_attachments: bool,
 ) -> Extracted {
-    let (first, second, year) = order_date_components(date_s);
-    let (mut hour, minute, second_of_minute) = parse_time_components(time_s);
-    if let Some(ampm_val) = ampm_s {
-        hour = apply_ampm(hour, &normalize_ampm(ampm_val));
-    }
-
     let message = clean_message(message_s);
     let attachment = if parse_attachments {
         parse_message_attachment(&message)
