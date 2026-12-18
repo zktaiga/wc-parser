@@ -1,6 +1,6 @@
 # Cross-library benchmark
 
-Compares `wc-parser` to [`whatsapp-chat-parser`](https://github.com/Pustur/whatsapp-chat-parser) on the same input using [hyperfine](https://github.com/sharkdp/hyperfine). The numbers in the top-level `README.md` were produced with this harness.
+Compares `wc-parser` to [`whatsapp-chat-parser`](https://github.com/Pustur/whatsapp-chat-parser) on the same input. For the published measurements, we verified the original private export's checksum and message count. Use the same runners with [hyperfine](https://github.com/sharkdp/hyperfine) below for your own export.
 
 ## Layout
 

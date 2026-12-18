@@ -14,40 +14,23 @@ A decently fast Rust library for parsing WhatsApp chat exports.
 
 ## Performance & Optimisations
 
-- **Memory-mapped I/O.** `parse_file` memory-maps the export with `memmap2` and passes a `&str` view straight into the parser. The contents are never copied into a `String`, so peak RSS stays roughly flat on multi-gigabyte inputs.
-- **Cow-based zero-copy pipeline.** `parse_lines` holds each line as `Cow::Borrowed(&str)` and only promotes to `Cow::Owned` when multi-line merging joins a continuation line onto it. `strip_rtl_and_trim_cow` likewise stays borrowed when the line has no RTL marks and no surrounding whitespace. The first real allocation is the `Message` struct.
-- **One-time regex compilation.** `REGEX_USER`, `REGEX_SYSTEM`, and `REGEX_ATTACHMENT` sit inside `std::sync::LazyLock`: compiled on first call, reused thereafter.
-- **Data-parallel extraction.** Regex capture extraction runs across CPU cores via `rayon`'s `into_par_iter`. Final `chrono::DateTime` construction runs sequentially over the resulting `Vec`.
-- **Integer-first datetime parsing.** Date and time fields are parsed into `u32`/`i32` directly from the regex captures and fed once each to `NaiveDate::from_ymd_opt` / `NaiveTime::from_hms_opt`. chrono's format-string parser is bypassed.
-- **Cached day-first detection.** Day-first vs month-first detection runs once after extraction, using a three-stage fallback: `check_above_12`, then `check_decreasing`, then `change_frequency_analysis` (in `src/datetime.rs`). The chosen orientation is applied uniformly when building each `Message`.
-- **Opt-in attachment parsing.** `REGEX_ATTACHMENT` is only evaluated when `parse_attachments = true`; default calls skip it.
-- **Opt-in debug logging.** Debug mode takes a separate, sequential path so log lines stay in order, and is off by default.
-
+`parse_file` memory-maps the export. The parser scans for message boundaries and borrows multiline spans directly from the input. It recognizes common bracketed timestamps without regex captures and falls back to regexes for other formats. Rayon workers extract messages in order and build timestamps immediately when the date order is known. Debug mode stays sequential.
 
 ## Benchmarks
 
-On the same input, `wc-parser` parses a real-world WhatsApp export roughly **4× faster** than the reference JavaScript library [`whatsapp-chat-parser`](https://github.com/Pustur/whatsapp-chat-parser) (v4.0.2).
-
-**Input:** an 8.75 MiB real-world WhatsApp export that parses to 154,582 messages. Both libraries produce the same message count on this input under each option combination.
+On an 8.75 MiB WhatsApp export, both libraries returned 154,582 messages in every variant. The slowest measured speedup was **18.67×** against [`whatsapp-chat-parser`](https://github.com/Pustur/whatsapp-chat-parser) 4.0.2.
 
 ### Results
 
-Wall time per `hyperfine` invocation (lower is better). Each invocation parses the file 20 times internally, so per-parse cost is `mean / 20`.
-
-| Variant                              | wc-parser 0.2.0 (Rust)  | whatsapp-chat-parser 4.0.2 (Node) | Speedup          |
-|--------------------------------------|-------------------------|-----------------------------------|------------------|
-| default                              | **858.7 ms ± 11.6 ms**  | 3.617 s ± 0.069 s                 | **4.21× ± 0.10** |
-| `daysFirst=true`                     | **791.3 ms ± 20.0 ms**  | 3.254 s ± 0.052 s                 | **4.11× ± 0.12** |
-| `daysFirst=true` + `parseAttachments`| **829.4 ms ± 10.5 ms**  | 3.508 s ± 0.072 s                 | **4.23× ± 0.10** |
-
-Per-parse means: `wc-parser` ≈ 40–43 ms, `whatsapp-chat-parser` ≈ 163–181 ms.
+| Variant | wc-parser 0.3.0 | JavaScript 4.0.2 | Median speedup |
+|---|---:|---:|---:|
+| Default | 9.23 ms | 178.86 ms | 19.39× |
+| `daysFirst=true` | 8.94 ms | 166.83 ms | 18.69× |
+| `daysFirst=true` + `parseAttachments` | 9.30 ms | 185.78 ms | 19.51× |
 
 ### Methodology
 
-- Tool: [`hyperfine`](https://github.com/sharkdp/hyperfine) 1.20 — 2 warmup runs + 10 measurement runs per command, `--shell=none`.
-- Each run invokes a thin CLI wrapper (one per library) that reads the file once and loops the parse call 20 times, so process startup (~40 ms on Node, ~1 ms on Rust) is <1% of the measured wall time.
-- Options are mapped so each variant exercises the same code path on both sides: Rust `ParseStringOptions { days_first, parse_attachments, .. }` ↔ JS `{ daysFirst, parseAttachments }`.
-- Wrappers suppress stdout (one-line summary on stderr only) to avoid I/O noise, and defeat dead-code elimination via `std::hint::black_box` (Rust) and a `globalThis` sink (Node).
+We ran each variant three times with release Rust builds and Node.js 26.15.1. Each process reads the export once and parses it 20 times. Times are medians of wall time divided by 20, including startup and file I/O. Speedups are medians of paired ratios. Results depend on hardware and export format.
 
 ### Reproduce
 
@@ -60,7 +43,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-wc-parser = "0.2.0"
+wc-parser = "0.3.0"
 ```
 
 ### Basic Usage
