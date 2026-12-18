@@ -156,11 +156,6 @@ fn split_author(body: &str) -> Option<(&str, &str)> {
     Some((&body[..pos], rest))
 }
 
-struct Chunk<'a> {
-    is_system: bool,
-    text: &'a str,
-}
-
 struct Extracted {
     first: u32,
     second: u32,
@@ -177,9 +172,8 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
     let mut days_first = options.days_first;
     let parse_attachments = options.parse_attachments;
 
-    let mut chunks = Vec::with_capacity(input.len() / 48);
+    let mut starts = Vec::with_capacity(input.len() / 48 + 1);
     let mut offset = 0;
-    let mut previous = None;
     for line in input.split('\n') {
         let start = offset;
         offset += line.len() + 1;
@@ -191,23 +185,16 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
                 days_first = Some(true);
             }
         }
-        let is_system = if header.is_some() || REGEX_USER.is_match(line) {
-            false
-        } else if REGEX_SYSTEM.is_match(line) {
-            true
-        } else {
-            continue;
-        };
-        // Continuations are already contiguous in the original export.
-        if let Some((from, system)) = previous.replace((start, is_system)) {
-            chunks.push(Chunk { is_system: system, text: &input[from..start - 1] });
+        // The system pattern accepts any tail, including user messages.
+        if header.is_some() || REGEX_SYSTEM.is_match(line) {
+            starts.push(start);
         }
     }
-    if let Some((from, system)) = previous {
-        chunks.push(Chunk { is_system: system, text: &input[from..] });
-    }
-
-    let extracted = chunks.into_par_iter().map(|c| extract_chunk(c, parse_attachments));
+    // Each range excludes only the newline before the next header.
+    starts.push(input.len() + 1);
+    let extracted = starts.par_windows(2).map(|pair| {
+        extract_chunk(&input[pair[0]..pair[1] - 1], parse_attachments)
+    });
     if days_first.is_some() {
         return extracted.map(|e| finalize(e, days_first)).collect();
     }
@@ -231,25 +218,22 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
         .collect()
 }
 
-fn extract_chunk(chunk: Chunk<'_>, parse_attachments: bool) -> Extracted {
-    if let Some((date, time, body)) = bracketed(chunk.text) {
-        // A colon on a continuation line must not turn a system event into a user message.
-        let first_line = body.split_once('\n').map_or(body, |(line, _)| line);
-        if let Some((author, rest)) = split_author(first_line) {
-            let message = &body[first_line.len() - rest.len()..];
-            return build_extracted(date, time, None, Some(author), message, parse_attachments);
-        }
-        let line = &chunk.text[..chunk.text.len() - body.len() + first_line.len()];
-        if !REGEX_USER.is_match(line) {
-            return build_extracted(date, time, None, None, body, parse_attachments);
-        }
+fn extract_chunk(text: &str, parse_attachments: bool) -> Extracted {
+    // Classify on the first physical line, not on the continuation text.
+    let first_line = text.split_once('\n').map_or(text, |(line, _)| line);
+    if let Some((date, time, body)) = bracketed(first_line)
+        && let Some((author, rest)) = split_author(body)
+    {
+        let message = &text[first_line.len() - rest.len()..];
+        return build_extracted(date, time, None, Some(author), message, parse_attachments);
     }
-    let regex = if chunk.is_system { &*REGEX_SYSTEM } else { &*REGEX_USER };
-    let caps = regex.captures(chunk.text).unwrap();
+    let is_system = !REGEX_USER.is_match(first_line);
+    let regex = if is_system { &*REGEX_SYSTEM } else { &*REGEX_USER };
+    let caps = regex.captures(text).unwrap();
     let date_s = caps.get(1).map_or("", |m| m.as_str());
     let time_s = caps.get(2).map_or("", |m| m.as_str());
     let ampm_s = caps.get(3).map(|m| m.as_str());
-    let (author_s, message_s) = if chunk.is_system {
+    let (author_s, message_s) = if is_system {
         (None, caps.get(4).map_or("", |m| m.as_str()))
     } else {
         (
