@@ -293,6 +293,22 @@ fn test_parse_string_debug_mode_runs_without_panic() {
 }
 
 #[test]
+fn test_parse_file_invalid_utf8_returns_invalid_data() {
+    use std::io::{ErrorKind, Write};
+
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("invalid-utf8-{}.txt", std::process::id()));
+    fs::File::create_new(&path)
+        .unwrap()
+        .write_all(&[0xff])
+        .unwrap();
+
+    let result = parse_file(&path, None);
+    fs::remove_file(path).unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[test]
 fn test_parse_file_missing_file_returns_error() {
     let result = parse_file("/nonexistent/path/that/should/not/exist.txt", None);
     assert!(result.is_err());
