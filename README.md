@@ -88,6 +88,14 @@ let options = ParseStringOptions {
 let messages = parse_string(chat_content, Some(options)).unwrap();
 ```
 
+### Timestamp validation
+
+`parse_string` rejects an invalid timestamp in a recognized message header. The error identifies the first failing message (counting from 1, not physical lines) without quoting its contents. `parse_file` returns `InvalidData` for these errors or invalid UTF-8. Non-header lines are still continuations or ignored preamble.
+
+Timestamp digits must be ASCII. Hours are 1–12 with AM/PM and 0–23 otherwise; absent seconds mean zero. `days_first` overrides automatic ordering of the two non-year fields. Detection still uses the whole export and falls back to day-first on a tie, even with a leading year. An impossible date under the selected order is an error, not a reason to swap that row.
+
+For pre-aggregated records use `parser::try_parse_messages`. The legacy `parser::parse_messages` keeps its `Vec` return type; on error it reports the failure to stderr and returns an empty vector, never partial results.
+
 ## Message Structure
 
 Each parsed message contains:

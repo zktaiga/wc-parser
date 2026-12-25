@@ -120,6 +120,116 @@ fn test_parse_string_all_formats() {
     }
 }
 
+fn parse_both_modes(
+    input: &str,
+    days_first: Option<bool>,
+) -> Result<Vec<wc_parser::models::Message>, String> {
+    let opts = |debug| {
+        Some(ParseStringOptions {
+            days_first,
+            debug,
+            ..Default::default()
+        })
+    };
+    let result = parse_string(input, opts(false));
+    assert_eq!(parse_string(input, opts(true)), result);
+    result
+}
+
+#[test]
+fn invalid_timestamps_are_errors_in_both_modes() {
+    for (header, days_first, reason) in [
+        ("[31/02/2024, 12:00:00]", None, "invalid date"),
+        ("[00/03/24, 12:00:00]", None, "invalid date"),
+        ("[02/29/24, 12:00:00]", Some(true), "invalid date"),
+        ("[13/03/24, 24:00:00]", None, "invalid time"),
+        ("13.03.24 22.60 -", None, "invalid time"),
+        ("[13/03/24, 23:59:60]", None, "invalid time"),
+        ("13/03/24, 00:25 PM -", None, "invalid 12-hour time"),
+        ("13/03/24, 13:25 a.m. -", None, "invalid 12-hour time"),
+        (
+            "[١٣/٠٣/٢٠٢٤, ١٤:٢٥:٣٦]",
+            None,
+            "timestamp requires ASCII digits",
+        ),
+        (
+            "[1٣/03/24, 12:00:00]",
+            None,
+            "timestamp requires ASCII digits",
+        ),
+        (
+            "[13/03/24, 12:00:０1]",
+            None,
+            "timestamp requires ASCII digits",
+        ),
+    ] {
+        let input = format!("{header} Sentinel: never quote this");
+        assert_eq!(
+            parse_both_modes(&input, days_first).unwrap_err(),
+            format!("message 1: {reason}"),
+            "{header}"
+        );
+    }
+}
+
+#[test]
+fn first_invalid_message_wins_even_before_order_is_known() {
+    let input = concat!(
+        "preamble\n[03/04/24, 00:00:00] A: ok\ncontinuation\n",
+        "29.02.2023 12:00 - system event\n",
+        "[03/04/24, ١٢:00:00] B: later extraction error\n",
+        "[03/04/24, 25:00:00] C: later time error",
+    );
+    for days_first in [None, Some(true)] {
+        assert_eq!(
+            parse_both_modes(input, days_first).unwrap_err(),
+            "message 2: invalid date"
+        );
+    }
+}
+
+#[test]
+fn valid_timestamp_boundaries_and_date_order_are_preserved() {
+    for (header, days_first, month, day, hour) in [
+        ("29.\u{202f}02. 24 12:00 a.m. -", None, 2, 29, 0),
+        ("[2024/02/29, 12:00 PM]", None, 2, 29, 12),
+        ("[2024/03/04, 01:00:00]", None, 4, 3, 1),
+        ("[03/2024/04, 01:00:00]", Some(false), 3, 4, 1),
+    ] {
+        let input = format!("{header} A: ١٢٣");
+        let rows = parse_both_modes(&input, days_first).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].date,
+            Utc.with_ymd_and_hms(2024, month, day, hour, 0, 0).unwrap()
+        );
+        assert_eq!(rows[0].message, "١٢٣");
+    }
+}
+
+#[test]
+fn malformed_raw_records_reject_the_whole_batch() {
+    use wc_parser::models::RawMessage;
+    use wc_parser::parser::{parse_messages, try_parse_messages};
+
+    let rows = [
+        RawMessage {
+            system: true,
+            msg: "13/03/24, 00:00 - event".into(),
+        },
+        RawMessage {
+            system: false,
+            msg: "13/03/24, 00:00 - missing author".into(),
+        },
+    ];
+    let opts = ParseStringOptions::default();
+    assert_eq!(
+        try_parse_messages(&rows, &opts).unwrap_err(),
+        "message 2: invalid message header"
+    );
+    assert!(parse_messages(&rows, &opts).is_empty());
+}
+
 #[test]
 fn test_parse_string_days_first_option() {
     let input = "3/6/18, 1:55 p.m. - a: m";
@@ -292,20 +402,31 @@ fn test_parse_string_debug_mode_runs_without_panic() {
     assert_eq!(parsed[4].message, "How are you?\nIs everything alright?");
 }
 
-#[test]
-fn test_parse_file_invalid_utf8_returns_invalid_data() {
-    use std::io::{ErrorKind, Write};
+fn invalid_file_error(label: &str, data: &[u8]) -> std::io::Error {
+    use std::io::Write;
 
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("invalid-utf8-{}.txt", std::process::id()));
+        .join(format!("invalid-{label}-{}.txt", std::process::id()));
     fs::File::create_new(&path)
         .unwrap()
-        .write_all(&[0xff])
+        .write_all(data)
         .unwrap();
-
     let result = parse_file(&path, None);
     fs::remove_file(path).unwrap();
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    result.unwrap_err()
+}
+
+#[test]
+fn test_parse_file_invalid_utf8_returns_invalid_data() {
+    let error = invalid_file_error("utf8", &[0xff]);
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn invalid_file_timestamp_returns_invalid_data() {
+    let error = invalid_file_error("timestamp", b"[13/03/24, 25:00:00] A: invalid");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "message 1: invalid time");
 }
 
 #[test]
