@@ -35,6 +35,7 @@ pub fn parse_string(s: &str, options: Option<ParseStringOptions>) -> Result<Vec<
 pub fn parse_file<P: AsRef<Path>>(path: P, options: Option<ParseStringOptions>) -> IoResult<Vec<Message>> {
     let file = File::open(path)?;
     let mmap = unsafe { Mmap::map(&file)? };
-    let text: &str = std::str::from_utf8(&mmap).expect("Chat file is not valid UTF-8");
+    let text = std::str::from_utf8(&mmap)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     parse_string(text, options).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
 }
