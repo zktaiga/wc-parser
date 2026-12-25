@@ -44,9 +44,9 @@ pub fn make_array_of_messages_with_debug(lines: &[&str], debug: bool) -> Vec<Raw
 
     for (line_idx, line) in lines.iter().enumerate() {
         if debug {
-            println!("🔍 DEBUG: Processing line {}: '{}'", line_idx + 1, line);
+            println!("🔍 DEBUG: Processing line {}", line_idx + 1);
         }
-        
+
         if !regex_parser.is_match(line) {
             if regex_parser_system.is_match(line) {
                 if debug {
@@ -90,24 +90,6 @@ pub fn make_array_of_messages_with_debug(lines: &[&str], debug: bool) -> Vec<Raw
     }
 
     acc
-}
-
-fn strip_rtl_and_trim(message: String) -> String {
-    let has_rtl = message.contains('\u{200E}') || message.contains('\u{200F}');
-    let cleaned = if has_rtl {
-        message
-            .chars()
-            .filter(|&c| c != '\u{200E}' && c != '\u{200F}')
-            .collect::<String>()
-    } else {
-        message
-    };
-    let trimmed = cleaned.trim();
-    if trimmed.len() == cleaned.len() {
-        cleaned
-    } else {
-        trimmed.to_string()
-    }
 }
 
 fn clean_message(message: &str) -> String {
@@ -170,7 +152,12 @@ struct Extracted {
     attachment: Option<Attachment>,
 }
 
-pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Message> {
+type Row<T> = Result<T, &'static str>;
+
+pub(crate) fn parse_lines(
+    input: &str,
+    options: &ParseStringOptions,
+) -> Result<Vec<Message>, String> {
     let mut days_first = options.days_first;
     let parse_attachments = options.parse_attachments;
 
@@ -198,30 +185,54 @@ pub(crate) fn parse_lines(input: &str, options: &ParseStringOptions) -> Vec<Mess
     let extracted = starts.par_windows(2).map(|pair| {
         extract_chunk(&input[pair[0]..pair[1] - 1], parse_attachments)
     });
-    if days_first.is_some() {
-        return extracted.map(|e| finalize(e, days_first)).collect();
-    }
-    let extracted: Vec<Extracted> = extracted.collect();
+    parse_parallel(extracted, days_first)
+}
 
-    if extracted.iter().any(|e| e.first > 12) {
-        days_first = Some(true);
-    } else if extracted.iter().any(|e| e.second > 12) {
-        days_first = Some(false);
-    } else {
-        let numeric_dates: Vec<Vec<i32>> = extracted
-            .iter()
-            .map(|e| vec![e.first as i32, e.second as i32, e.year])
+fn parse_parallel(
+    rows: impl IndexedParallelIterator<Item = Row<Extracted>>,
+    days_first: Option<bool>,
+) -> Result<Vec<Message>, String> {
+    if let Some(order) = days_first {
+        let messages: Vec<_> = rows
+            .map(|row| row.and_then(|e| finalize(e, order)))
             .collect();
-        days_first = days_before_months(&numeric_dates);
+        return ordered_results(messages);
     }
+    finish(rows.collect(), None)
+}
 
-    extracted
-        .into_iter()
-        .map(|e| finalize(e, days_first))
+// Collect indexed Rayon results before propagating errors. Parallel Result
+// collection can return any worker's error, not necessarily the first one.
+fn ordered_results(rows: impl IntoIterator<Item = Row<Message>>) -> Result<Vec<Message>, String> {
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| row.map_err(|reason| format!("message {}: {reason}", index + 1)))
         .collect()
 }
 
-fn extract_chunk(text: &str, parse_attachments: bool) -> Extracted {
+fn finish(rows: Vec<Row<Extracted>>, days_first: Option<bool>) -> Result<Vec<Message>, String> {
+    // Keep extraction failures in place: an earlier row can still fail calendar
+    // validation once the order is known.
+    let order = days_first.unwrap_or_else(|| {
+        let dates = || rows.iter().flatten();
+        if dates().any(|e| e.first > 12) {
+            return true;
+        }
+        if dates().any(|e| e.second > 12) {
+            return false;
+        }
+        let numeric_dates: Vec<Vec<i32>> = dates()
+            .map(|e| vec![e.first as i32, e.second as i32, e.year])
+            .collect();
+        days_before_months(&numeric_dates).unwrap_or(true)
+    });
+    ordered_results(
+        rows.into_iter()
+            .map(|row| row.and_then(|e| finalize(e, order))),
+    )
+}
+
+fn extract_chunk(text: &str, parse_attachments: bool) -> Row<Extracted> {
     // Classify on the first physical line, not on the continuation text.
     let first_line = memchr::memchr(b'\n', text.as_bytes()).map_or(text, |end| &text[..end]);
     if let Some((date, time, body)) = bracketed(first_line)
@@ -231,40 +242,49 @@ fn extract_chunk(text: &str, parse_attachments: bool) -> Extracted {
         // The header check guarantees exactly HH:MM:SS with ASCII digits.
         let digits = time.as_bytes();
         let pair = |i: usize| u32::from(digits[i] - b'0') * 10 + u32::from(digits[i + 1] - b'0');
-        return build_extracted(
+        return Ok(build_extracted(
             order_date_components(date),
             (pair(0), pair(3), pair(6)),
             Some(author),
             message,
             parse_attachments,
-        );
+        ));
     }
-    let is_system = !REGEX_USER.is_match(first_line);
-    let regex = if is_system { &*REGEX_SYSTEM } else { &*REGEX_USER };
-    let caps = regex.captures(text).unwrap();
-    let date_s = caps.get(1).map_or("", |m| m.as_str());
-    let time_s = caps.get(2).map_or("", |m| m.as_str());
-    let ampm_s = caps.get(3).map(|m| m.as_str());
-    let (author_s, message_s) = if is_system {
-        (None, caps.get(4).map_or("", |m| m.as_str()))
-    } else {
-        (
-            caps.get(4).map(|m| m.as_str()),
-            caps.get(5).map_or("", |m| m.as_str()),
-        )
-    };
+    extract_regex(text, !REGEX_USER.is_match(first_line), parse_attachments)
+}
 
-    let (mut hour, minute, second) = parse_time_components(time_s);
-    if let Some(ampm) = ampm_s {
-        hour = apply_ampm(hour, &normalize_ampm(ampm));
+fn extract_regex(text: &str, system: bool, parse_attachments: bool) -> Row<Extracted> {
+    let regex = if system { &*REGEX_SYSTEM } else { &*REGEX_USER };
+    let caps = regex.captures(text).ok_or("invalid message header")?;
+    let date = caps.get(1).ok_or("missing date")?.as_str();
+    let time = caps.get(2).ok_or("missing time")?.as_str();
+    // The regex deliberately recognizes Unicode decimal digits so a bad
+    // timestamp isn't silently folded into the previous message. The numeric
+    // helpers require ASCII digits; date separators can include Unicode space.
+    if !time.is_ascii()
+        || (!date.is_ascii() && date.chars().any(|c| !c.is_ascii() && !c.is_whitespace()))
+    {
+        return Err("timestamp requires ASCII digits");
     }
-    build_extracted(
-        order_date_components(date_s),
+    let (mut hour, minute, second) = parse_time_components(time);
+    if let Some(ampm) = caps.get(3) {
+        if !(1..=12).contains(&hour) {
+            return Err("invalid 12-hour time");
+        }
+        hour = apply_ampm(hour, &normalize_ampm(ampm.as_str()));
+    }
+    let (author, message) = if system {
+        (None, caps.get(4))
+    } else {
+        (caps.get(4).map(|m| m.as_str()), caps.get(5))
+    };
+    Ok(build_extracted(
+        order_date_components(date),
         (hour, minute, second),
-        author_s,
-        message_s,
+        author,
+        message.ok_or("missing message")?.as_str(),
         parse_attachments,
-    )
+    ))
 }
 
 fn build_extracted(
@@ -294,24 +314,23 @@ fn build_extracted(
     }
 }
 
-fn finalize(e: Extracted, days_first: Option<bool>) -> Message {
-    let (day_u, month_u) = if days_first == Some(false) {
-        (e.second, e.first)
-    } else {
+fn finalize(e: Extracted, days_first: bool) -> Row<Message> {
+    let (day, month) = if days_first {
         (e.first, e.second)
+    } else {
+        (e.second, e.first)
     };
-    let naive_date = chrono::NaiveDate::from_ymd_opt(e.year, month_u, day_u).unwrap();
-    let naive_time = chrono::NaiveTime::from_hms_opt(e.hour, e.minute, e.second_of_minute).unwrap();
-    let final_date = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-        naive_date.and_time(naive_time),
-        chrono::Utc,
-    );
-    Message {
-        date: final_date,
+    let date = chrono::NaiveDate::from_ymd_opt(e.year, month, day)
+        .ok_or("invalid date")?
+        .and_hms_opt(e.hour, e.minute, e.second_of_minute)
+        .ok_or("invalid time")?
+        .and_utc();
+    Ok(Message {
+        date,
         author: e.author,
         message: e.message,
         attachment: e.attachment,
-    }
+    })
 }
 
 /// Parses a message extracting the attachment if it's present.
@@ -328,154 +347,42 @@ fn parse_message_attachment(message: &str) -> Option<Attachment> {
     })
 }
 
-/// Parses and array of raw messages into an array of structured objects.
+/// Compatibility wrapper for callers expecting a vector. On invalid input,
+/// report the error to stderr and return an empty vector, never a partial chat.
+/// Prefer [`try_parse_messages`] to distinguish an error from an empty chat.
 pub fn parse_messages(messages: &[RawMessage], options: &ParseStringOptions) -> Vec<Message> {
-    let mut days_first = options.days_first;
-    let parse_attachments = options.parse_attachments;
-    let debug = options.debug;
+    try_parse_messages(messages, options).unwrap_or_else(|error| {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "wc-parser: {error}");
+        Vec::new()
+    })
+}
 
-    if debug {
-        println!("🔍 DEBUG: Starting message parsing with {} messages", messages.len());
-        println!("🔍 DEBUG: Options - days_first: {:?}, parse_attachments: {}", days_first, parse_attachments);
-        println!("🔍 DEBUG: =====================================");
+/// Parse raw messages or return the first invalid header or timestamp, numbered from one.
+pub fn try_parse_messages(
+    messages: &[RawMessage],
+    options: &ParseStringOptions,
+) -> Result<Vec<Message>, String> {
+    let extract = |raw: &RawMessage| extract_regex(&raw.msg, raw.system, options.parse_attachments);
+    if !options.debug {
+        return parse_parallel(messages.par_iter().map(extract), options.days_first);
     }
 
-    // Precompiled regexes for user and system messages (static)
-    let regex_user = &*REGEX_USER;
-    let regex_system = &*REGEX_SYSTEM;
-
-    // Use parallel iterator for faster processing when debug is disabled
-    let parsed: Vec<_> = if debug {
-        messages
-            .iter()
-            .enumerate()
-            .map(|(msg_idx, obj)| {
-                // existing sequential logic
-                let (system, msg) = (&obj.system, &obj.msg);
-                let regex = if *system { regex_system } else { regex_user };
-                if debug {
-                    println!("🔍 DEBUG: Processing message {}: {} message", msg_idx + 1, if *system { "system" } else { "user" });
-                    println!("🔍 DEBUG: Raw message: '{}'", msg);
-                    println!("🔍 DEBUG: Using regex: {}", regex.as_str());
-                }
-                let caps = regex.captures(msg.as_ref()).unwrap();
-                let date = caps.get(1).map_or("", |m| m.as_str()).to_string();
-                let time = caps.get(2).map_or("", |m| m.as_str()).to_string();
-                let ampm = caps.get(3).map(|m| m.as_str().to_string());
-                let (author, message) = if *system {
-                    (None, caps.get(4).map_or("", |m| m.as_str()).to_string())
-                } else {
-                    (
-                        caps.get(4).map(|m| m.as_str().to_string()),
-                        caps.get(5).map_or("", |m| m.as_str()).to_string(),
-                    )
-                };
-                if debug {
-                    println!("🔍 DEBUG: Extracted components:\n - Date: '{}'\n - Time: '{}'\n - AM/PM: '{:?}'\n - Author: '{:?}'\n - Message (before cleanup): '{}'", date, time, ampm, author, message);
-                }
-                let message = strip_rtl_and_trim(message);
-                (date, time, ampm, author, message)
-            })
-            .collect()
-    } else {
-        messages
-            .par_iter()
-            .map(|obj| {
-                let (system, msg) = (&obj.system, &obj.msg);
-                let regex = if *system { regex_system } else { regex_user };
-                let caps = regex.captures(msg.as_ref()).unwrap();
-                let date = caps.get(1).map_or("", |m| m.as_str()).to_string();
-                let time = caps.get(2).map_or("", |m| m.as_str()).to_string();
-                let ampm = caps.get(3).map(|m| m.as_str().to_string());
-                let (author, message) = if *system {
-                    (None, caps.get(4).map_or("", |m| m.as_str()).to_string())
-                } else {
-                    (
-                        caps.get(4).map(|m| m.as_str().to_string()),
-                        caps.get(5).map_or("", |m| m.as_str()).to_string(),
-                    )
-                };
-                let message = strip_rtl_and_trim(message);
-                (date, time, ampm, author, message)
-            })
-            .collect()
-    };
-
-    if days_first.is_none() {
-        if debug {
-            println!("🔍 DEBUG: Date format not specified, attempting auto-detection...");
-        }
-        let numeric_dates: Vec<Vec<i32>> = parsed
-            .iter()
-            .map(|(date, _, _, _, _)| {
-                let (f, s, y) = order_date_components(date);
-                vec![f as i32, s as i32, y]
-            })
-            .collect();
-        days_first = days_before_months(&numeric_dates);
-        if debug {
-            println!("🔍 DEBUG: Date format auto-detection result: days_first = {:?}", days_first);
-        }
-    }
-
-    let build_message = |(date, time, ampm, author, message): (String, String, Option<String>, Option<String>, String)| -> Message {
-        let (day_u, month_u, year_i) = {
-            let (first, second, year) = order_date_components(&date);
-            if days_first == Some(false) {
-                (second, first, year)
-            } else {
-                (first, second, year)
-            }
-        };
-        let (mut hour_u, minute_u, second_u) = parse_time_components(&time);
-        if let Some(ampm_val) = ampm {
-            hour_u = apply_ampm(hour_u, &normalize_ampm(&ampm_val));
-        }
-        let naive_date = chrono::NaiveDate::from_ymd_opt(year_i, month_u, day_u).unwrap();
-        let naive_time = chrono::NaiveTime::from_hms_opt(hour_u, minute_u, second_u).unwrap();
-        let final_date = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-            naive_date.and_time(naive_time),
-            chrono::Utc,
-        );
-        let attachment = if parse_attachments {
-            parse_message_attachment(&message)
-        } else {
-            None
-        };
-        Message {
-            date: final_date,
-            author,
-            message,
-            attachment,
-        }
-    };
-
-    let final_messages: Vec<Message> = if debug {
-        parsed
-            .into_iter()
-            .enumerate()
-            .map(|(msg_idx, tuple)| {
-                println!("🔍 DEBUG: Creating final message object {}", msg_idx + 1);
-                build_message(tuple)
-            })
-            .collect()
-    } else {
-        parsed.into_par_iter().map(build_message).collect()
-    };
-
-    if debug {
-        println!("🔍 DEBUG: Message parsing complete!");
-        println!("🔍 DEBUG: Total messages processed: {}", final_messages.len());
-        let authors: std::collections::HashSet<_> = final_messages.iter()
-            .filter_map(|m| m.author.as_ref())
-            .collect();
-        println!("🔍 DEBUG: Unique authors: {}", authors.len());
-        let with_attachments = final_messages.iter().filter(|m| m.attachment.is_some()).count();
-        println!("🔍 DEBUG: Messages with attachments: {}", with_attachments);
-        println!("🔍 DEBUG: =====================================");
-    }
-
-    final_messages
+    let rows = messages
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            println!(
+                "🔍 DEBUG: Processing message {} (system: {})",
+                index + 1,
+                raw.system
+            );
+            extract(raw)
+        })
+        .collect();
+    let parsed = finish(rows, options.days_first)?;
+    println!("🔍 DEBUG: Total messages processed: {}", parsed.len());
+    Ok(parsed)
 }
 
 #[cfg(test)]
