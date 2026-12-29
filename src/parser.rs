@@ -236,6 +236,8 @@ fn extract_chunk(text: &str, parse_attachments: bool) -> Row<Extracted> {
     // Classify on the first physical line, not on the continuation text.
     let first_line = memchr::memchr(b'\n', text.as_bytes()).map_or(text, |end| &text[..end]);
     if let Some((date, time, body)) = bracketed(first_line)
+        // Let the regex distinguish a dash separator from a leading hyphen in the name.
+        && !body.starts_with('-')
         && let Some((author, rest)) = split_author(body)
     {
         let message = &text[first_line.len() - rest.len()..];

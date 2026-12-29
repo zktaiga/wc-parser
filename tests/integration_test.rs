@@ -137,6 +137,19 @@ fn parse_both_modes(
 }
 
 #[test]
+fn bracketed_separator_matches_both_modes() {
+    let input = concat!(
+        "[15/11/26, 12:34:56] - Unit: x\n",
+        "[15/11/26, 12:35:00] -Unit: y\n",
+        "[15/11/26, 12:36:00] - - Unit: z",
+    );
+    let rows = parse_both_modes(input, None).unwrap();
+    assert_eq!(rows[0].author.as_deref(), Some("Unit"));
+    assert_eq!(rows[1].author.as_deref(), Some("-Unit"));
+    assert_eq!(rows[2].author.as_deref(), Some("- Unit"));
+}
+
+#[test]
 fn invalid_timestamps_are_errors_in_both_modes() {
     for (header, days_first, reason) in [
         ("[31/02/2024, 12:00:00]", None, "invalid date"),
